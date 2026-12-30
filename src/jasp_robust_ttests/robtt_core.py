@@ -7,7 +7,7 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 import polars as pl
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import Field, field_validator
 
 import jasp
 import jasp_graphs as jg
@@ -16,20 +16,13 @@ import jaspbayes_rs as jb
 from ._common import (
     AnalysisKind,
     build_ensemble_model_grid,
-    coerce_bool,
-    coerce_float,
-    coerce_int,
-    coerce_single_str,
-    coerce_str_list,
     compute_truncation_bounds,
     format_prior_label,
-    normalize_ci_level,
     ordered_group_levels,
     parse_prior_item,
     rho_to_logsdr,
     rho_to_sdr,
     summarize_draws,
-    unwrap_qml,
 )
 from .plots import (
     individual_models_forest_plot,
@@ -77,7 +70,7 @@ def _default_common_variance() -> list[dict[str, Any]]:
 
 
 def _coerce_prior_list(raw: Any) -> list[dict[str, Any]]:
-    v = unwrap_qml(raw)
+    v = jasp.qml.unwrap_qml(raw)
     if v is None:
         return []
     if isinstance(v, Mapping):
@@ -85,7 +78,7 @@ def _coerce_prior_list(raw: Any) -> list[dict[str, Any]]:
     if isinstance(v, list):
         out: list[dict[str, Any]] = []
         for item in v:
-            u = unwrap_qml(item)
+            u = jasp.qml.unwrap_qml(item)
             if isinstance(u, Mapping):
                 out.append(dict(u))
         return out
@@ -95,21 +88,19 @@ def _coerce_prior_list(raw: Any) -> list[dict[str, Any]]:
 # ── Pydantic Options Models (1:1 QML Contract Across All 3 Analyses) ─────────
 
 
-class _BaseRobttOptions(BaseModel):
-    model_config = ConfigDict(populate_by_name=True, extra="ignore")
-
+class _BaseRobttOptions(jasp.OptionsModel):
     # Input (`ModelAveragedTTestInput.qml`)
-    dependent: list[str] = Field(default_factory=list, alias="dependent")
-    group: str = Field(default="", alias="group")
-    prior_distribution_plot: bool = Field(default=False, alias="priorDistributionPlot")
+    dependent: jasp.QmlVars = Field(default_factory=list)
+    group: jasp.QmlVar = ""
+    prior_distribution_plot: jasp.QmlBool = False
 
     # Truncation controls (`ModelAveragedTTestInput.qml`)
-    truncation: str = Field(default="truncationStandardDeviation", alias="truncation")
-    truncation_sd_grouping: str = Field(default="perSample", alias="truncationStandardDeviationGrouping")
+    truncation: jasp.QmlStr = "truncationStandardDeviation"
+    truncation_sd_grouping: jasp.QmlStr = Field(default="perSample", alias="truncationStandardDeviationGrouping")
     truncation_sd_sample1: Any = Field(default="3", alias="truncationStandardDeviationSample1")
     truncation_sd_sample2: Any = Field(default="3", alias="truncationStandardDeviationSample2")
     truncation_sd_both: Any = Field(default="3", alias="truncationStandardDeviationBothSamples")
-    truncation_bounds_grouping: str = Field(default="perSample", alias="truncationBoundsGrouping")
+    truncation_bounds_grouping: jasp.QmlStr = "perSample"
     truncation_bounds_s1_lo: Any = Field(default="-3", alias="truncationBoundsSample1Lower")
     truncation_bounds_s1_hi: Any = Field(default="3", alias="truncationBoundsSample1Upper")
     truncation_bounds_s2_lo: Any = Field(default="-3", alias="truncationBoundsSample2Lower")
@@ -118,203 +109,91 @@ class _BaseRobttOptions(BaseModel):
     truncation_bounds_both_hi: Any = Field(default="3", alias="truncationBoundsBothSamplesUpper")
 
     # Inference (`ModelAveragedTTestInference.qml`)
-    inference_conditional: bool = Field(default=True, alias="inferenceConditionalParameterEstimates")
-    inference_models_overview: bool = Field(default=False, alias="inferenceModelsOverview")
-    inference_models_overview_bf: str = Field(default="inclusion", alias="inferenceModelsOverviewBfComparison")
-    inference_models_overview_order: str = Field(default="modelNumber", alias="inferenceModelsOverviewOrder")
-    inference_individual_models: bool = Field(default=False, alias="inferenceIndividualModels")
-    inference_individual_single: bool = Field(default=False, alias="inferenceIndividualModelsSingleModel")
-    inference_individual_single_num: int = Field(default=1, alias="inferenceIndividualModelsSingleModelNumber")
-    bayes_factor_type: str = Field(default="BF10", alias="bayesFactorType")
-    inference_ci_width: float = Field(default=0.95, alias="inferenceCiWidth")
-    inference_shorten_prior_name: bool = Field(default=False, alias="inferenceShortenPriorName")
-    inference_sdr: bool = Field(default=True, alias="inferencePrecisionAllocationAsStandardDeviationRatio")
+    inference_conditional: jasp.QmlBool = Field(default=True, alias="inferenceConditionalParameterEstimates")
+    inference_models_overview: jasp.QmlBool = False
+    inference_models_overview_bf: jasp.QmlStr = Field(default="inclusion", alias="inferenceModelsOverviewBfComparison")
+    inference_models_overview_order: jasp.QmlStr = "modelNumber"
+    inference_individual_models: jasp.QmlBool = False
+    inference_individual_single: jasp.QmlBool = Field(default=False, alias="inferenceIndividualModelsSingleModel")
+    inference_individual_single_num: jasp.QmlInt = Field(default=1, alias="inferenceIndividualModelsSingleModelNumber")
+    bayes_factor_type: jasp.QmlStr = "BF10"
+    inference_ci_width: jasp.QmlCI = 0.95
+    inference_shorten_prior_name: jasp.QmlBool = False
+    inference_sdr: jasp.QmlBool = Field(default=True, alias="inferencePrecisionAllocationAsStandardDeviationRatio")
 
     # Plots (`ModelAveragedTTestPlots.qml`)
-    plots_pooled_effect: bool = Field(default=False, alias="plotsPooledEstimatesEffect")
-    plots_pooled_heterogeneity: bool = Field(default=False, alias="plotsPooledEstimatesUnequalVariances")
-    plots_pooled_outliers: bool = Field(default=False, alias="plotsPooledEstimatesOutliers")
-    plots_pooled_type: str = Field(default="averaged", alias="plotsPooledEstimatesType")
-    plots_pooled_prior: bool = Field(default=True, alias="plotsPooledEstimatesPriorDistribution")
-    plot_height: int = Field(default=340, alias="plotHeight")
-    plot_width: int = Field(default=420, alias="plotWidth")
+    plots_pooled_effect: jasp.QmlBool = Field(default=False, alias="plotsPooledEstimatesEffect")
+    plots_pooled_heterogeneity: jasp.QmlBool = Field(default=False, alias="plotsPooledEstimatesUnequalVariances")
+    plots_pooled_outliers: jasp.QmlBool = Field(default=False, alias="plotsPooledEstimatesOutliers")
+    plots_pooled_type: jasp.QmlStr = Field(default="averaged", alias="plotsPooledEstimatesType")
+    plots_pooled_prior: jasp.QmlBool = Field(default=True, alias="plotsPooledEstimatesPriorDistribution")
+    plot_height: jasp.QmlInt = 340
+    plot_width: jasp.QmlInt = 420
 
     # MCMC Diagnostics (`ModelAveragedTTestMcmcDiagnostics.qml`)
-    mcmc_diag_overview_table: bool = Field(default=False, alias="mcmcDiagnosticsOverviewTable")
-    mcmc_diag_plot_effect: bool = Field(default=False, alias="mcmcDiagnosticsPlotEffect")
-    mcmc_diag_plot_heterogeneity: bool = Field(default=False, alias="mcmcDiagnosticsPlotUnequalVariances")
-    mcmc_diag_plot_outliers: bool = Field(default=False, alias="mcmcDiagnosticsPlotOutliers")
-    mcmc_diag_type_trace: bool = Field(default=False, alias="mcmcDiagnosticsPlotTypeTrace")
-    mcmc_diag_type_acf: bool = Field(default=False, alias="mcmcDiagnosticsPlotTypeAutocorrelation")
-    mcmc_diag_type_density: bool = Field(default=False, alias="mcmcDiagnosticsPlotTypePosteriorSamplesDensity")
-    mcmc_diag_single_model: bool = Field(default=False, alias="mcmcDiagnosticsPlotSingleModel")
-    mcmc_diag_single_model_num: int = Field(default=1, alias="mcmcDiagnosticsPlotSingleModelNumber")
+    mcmc_diag_overview_table: jasp.QmlBool = Field(default=False, alias="mcmcDiagnosticsOverviewTable")
+    mcmc_diag_plot_effect: jasp.QmlBool = Field(default=False, alias="mcmcDiagnosticsPlotEffect")
+    mcmc_diag_plot_heterogeneity: jasp.QmlBool = Field(default=False, alias="mcmcDiagnosticsPlotUnequalVariances")
+    mcmc_diag_plot_outliers: jasp.QmlBool = Field(default=False, alias="mcmcDiagnosticsPlotOutliers")
+    mcmc_diag_type_trace: jasp.QmlBool = Field(default=False, alias="mcmcDiagnosticsPlotTypeTrace")
+    mcmc_diag_type_acf: jasp.QmlBool = Field(default=False, alias="mcmcDiagnosticsPlotTypeAutocorrelation")
+    mcmc_diag_type_density: jasp.QmlBool = Field(default=False, alias="mcmcDiagnosticsPlotTypePosteriorSamplesDensity")
+    mcmc_diag_single_model: jasp.QmlBool = Field(default=False, alias="mcmcDiagnosticsPlotSingleModel")
+    mcmc_diag_single_model_num: jasp.QmlInt = Field(default=1, alias="mcmcDiagnosticsPlotSingleModelNumber")
 
     # Priors (`ModelAveragedTTestPriors.qml` + main forms)
-    priors_null: bool = Field(default=False, alias="priorsNull")
-    priors_common: bool = Field(default=False, alias="priorsCommon")
-    models_effect: list[dict[str, Any]] = Field(default_factory=_default_effect_alt, alias="modelsEffect")
-    models_effect_null: list[dict[str, Any]] = Field(default_factory=_default_effect_null, alias="modelsEffectNull")
-    models_unequal_variances: list[dict[str, Any]] = Field(default_factory=_default_hetero_alt, alias="modelsUnequalVariances")
-    models_unequal_variances_null: list[dict[str, Any]] = Field(default_factory=_default_hetero_null, alias="modelsUnequalVariancesNull")
-    models_outliers: list[dict[str, Any]] = Field(default_factory=_default_outliers_alt, alias="modelsOutliers")
-    models_outliers_null: list[dict[str, Any]] = Field(default_factory=_default_outliers_null, alias="modelsOutliersNull")
-    model_common_mean: list[dict[str, Any]] = Field(default_factory=_default_common_mean, alias="modelCommonMean")
-    model_common_variance: list[dict[str, Any]] = Field(default_factory=_default_common_variance, alias="modelCommonVariance")
+    priors_null: jasp.QmlBool = False
+    priors_common: jasp.QmlBool = False
+    models_effect: list[dict[str, Any]] = Field(default_factory=_default_effect_alt)
+    models_effect_null: list[dict[str, Any]] = Field(default_factory=_default_effect_null)
+    models_unequal_variances: list[dict[str, Any]] = Field(default_factory=_default_hetero_alt)
+    models_unequal_variances_null: list[dict[str, Any]] = Field(default_factory=_default_hetero_null)
+    models_outliers: list[dict[str, Any]] = Field(default_factory=_default_outliers_alt)
+    models_outliers_null: list[dict[str, Any]] = Field(default_factory=_default_outliers_null)
+    model_common_mean: list[dict[str, Any]] = Field(default_factory=_default_common_mean)
+    model_common_variance: list[dict[str, Any]] = Field(default_factory=_default_common_variance)
 
     # Advanced (`ModelAveragedTTestAdvanced.qml`)
-    mcmc_adaptation: int = Field(default=5000, alias="advancedMcmcAdaptation")
-    mcmc_samples: int = Field(default=5000, alias="advancedMcmcSamples")
-    mcmc_chains: int = Field(default=4, alias="advancedMcmcChains")
-    mcmc_thin: int = Field(default=1, alias="advancedMcmcThin")
-    set_seed: bool = Field(default=False, alias="setSeed")
-    seed: int = Field(default=1, alias="seed")
+    mcmc_adaptation: jasp.QmlInt = Field(default=5000, alias="advancedMcmcAdaptation")
+    mcmc_samples: jasp.QmlInt = Field(default=5000, alias="advancedMcmcSamples")
+    mcmc_chains: jasp.QmlInt = Field(default=4, alias="advancedMcmcChains")
+    mcmc_thin: jasp.QmlInt = Field(default=1, alias="advancedMcmcThin")
+    set_seed: jasp.QmlBool = False
+    seed: jasp.QmlInt = 1
 
     # Optional engine / summary-statistics overrides (programmatic & API support)
-    adapt_delta: float = Field(default=0.90, alias="adaptDelta")
-    max_treedepth: int = Field(default=12, alias="maxTreedepth")
-    bridge_method: str = Field(default="warp3", alias="bridgeMethod")
-    max_rhat: float = Field(default=1.05, alias="maxRhat")
-    min_ess: float = Field(default=500.0, alias="minEss")
-    max_bridge_re2: float = Field(default=0.05, alias="maxBridgeRe2")
-    likelihood_override: str | None = Field(default=None, alias="likelihoodOverride")
+    adapt_delta: jasp.QmlFloat = 0.90
+    max_treedepth: jasp.QmlInt = 12
+    bridge_method: jasp.QmlStr = "warp3"
+    max_rhat: jasp.QmlFloat = 1.05
+    min_ess: jasp.QmlFloat = 500.0
+    max_bridge_re2: jasp.QmlFloat = 0.05
+    likelihood_override: str | None = None
 
     # Optional summary-statistics mode (Group 1 = Sample 1, Group 2 = Sample 2)
-    mean1: float | None = Field(default=None, alias="mean1")
-    mean2: float | None = Field(default=None, alias="mean2")
-    sd1: float | None = Field(default=None, alias="sd1")
-    sd2: float | None = Field(default=None, alias="sd2")
-    n1: int | None = Field(default=None, alias="n1")
-    n2: int | None = Field(default=None, alias="n2")
-    group1_label: str = Field(default="Group 1", alias="group1Label")
-    group2_label: str = Field(default="Group 2", alias="group2Label")
+    mean1: jasp.QmlOptFloat = None
+    mean2: jasp.QmlOptFloat = None
+    sd1: jasp.QmlOptFloat = None
+    sd2: jasp.QmlOptFloat = None
+    n1: jasp.QmlOptInt = None
+    n2: jasp.QmlOptInt = None
+    group1_label: jasp.QmlStr = "Group 1"
+    group2_label: jasp.QmlStr = "Group 2"
 
-    @model_validator(mode="before")
+    @field_validator(
+        "models_effect",
+        "models_effect_null",
+        "models_unequal_variances",
+        "models_unequal_variances_null",
+        "models_outliers",
+        "models_outliers_null",
+        "model_common_mean",
+        "model_common_variance",
+        mode="before",
+    )
     @classmethod
-    def _unwrap_qml_fields(cls, data: Any) -> Any:
-        if not isinstance(data, Mapping):
-            return data
-        out = dict(data)
-
-        if "dependent" in out:
-            out["dependent"] = coerce_str_list(out["dependent"])
-        if "group" in out:
-            out["group"] = coerce_single_str(out["group"], "")
-
-        for bk in (
-            "priorDistributionPlot",
-            "prior_distribution_plot",
-            "inferenceConditionalParameterEstimates",
-            "inference_conditional",
-            "inferenceModelsOverview",
-            "inference_models_overview",
-            "inferenceIndividualModels",
-            "inference_individual_models",
-            "inferenceIndividualModelsSingleModel",
-            "inference_individual_single",
-            "inferenceShortenPriorName",
-            "inference_shorten_prior_name",
-            "inferencePrecisionAllocationAsStandardDeviationRatio",
-            "inference_sdr",
-            "plotsPooledEstimatesEffect",
-            "plots_pooled_effect",
-            "plotsPooledEstimatesUnequalVariances",
-            "plots_pooled_heterogeneity",
-            "plotsPooledEstimatesOutliers",
-            "plots_pooled_outliers",
-            "plotsPooledEstimatesPriorDistribution",
-            "plots_pooled_prior",
-            "mcmcDiagnosticsOverviewTable",
-            "mcmc_diag_overview_table",
-            "mcmcDiagnosticsPlotEffect",
-            "mcmc_diag_plot_effect",
-            "mcmcDiagnosticsPlotUnequalVariances",
-            "mcmc_diag_plot_heterogeneity",
-            "mcmcDiagnosticsPlotOutliers",
-            "mcmc_diag_plot_outliers",
-            "mcmcDiagnosticsPlotTypeTrace",
-            "mcmc_diag_type_trace",
-            "mcmcDiagnosticsPlotTypeAutocorrelation",
-            "mcmc_diag_type_acf",
-            "mcmcDiagnosticsPlotTypePosteriorSamplesDensity",
-            "mcmc_diag_type_density",
-            "mcmcDiagnosticsPlotSingleModel",
-            "mcmc_diag_single_model",
-            "priorsNull",
-            "priors_null",
-            "priorsCommon",
-            "priors_common",
-            "setSeed",
-            "set_seed",
-        ):
-            if bk in out:
-                out[bk] = coerce_bool(out[bk])
-
-        for sk in (
-            "truncation",
-            "truncationStandardDeviationGrouping",
-            "truncationBoundsGrouping",
-            "inferenceModelsOverviewBfComparison",
-            "inferenceModelsOverviewOrder",
-            "bayesFactorType",
-            "plotsPooledEstimatesType",
-            "bridgeMethod",
-            "group1Label",
-            "group2Label",
-        ):
-            if sk in out:
-                out[sk] = coerce_single_str(out[sk])
-
-        for ik, dv in (
-            ("inferenceIndividualModelsSingleModelNumber", 1),
-            ("mcmcDiagnosticsPlotSingleModelNumber", 1),
-            ("advancedMcmcAdaptation", 5000),
-            ("advancedMcmcSamples", 5000),
-            ("advancedMcmcChains", 4),
-            ("advancedMcmcThin", 1),
-            ("seed", 1),
-            ("plotHeight", 340),
-            ("plotWidth", 420),
-            ("maxTreedepth", 12),
-        ):
-            if ik in out:
-                out[ik] = coerce_int(out[ik], dv)
-
-        for ck in ("inferenceCiWidth", "inference_ci_width"):
-            if ck in out:
-                out[ck] = normalize_ci_level(out[ck], 0.95)
-
-        for fk, dv in (
-            ("adaptDelta", 0.90),
-            ("maxRhat", 1.05),
-            ("minEss", 500.0),
-            ("maxBridgeRe2", 0.05),
-        ):
-            if fk in out:
-                out[fk] = coerce_float(out[fk], dv)
-
-        for pk in (
-            "modelsEffect",
-            "models_effect",
-            "modelsEffectNull",
-            "models_effect_null",
-            "modelsUnequalVariances",
-            "models_unequal_variances",
-            "modelsUnequalVariancesNull",
-            "models_unequal_variances_null",
-            "modelsOutliers",
-            "models_outliers",
-            "modelsOutliersNull",
-            "models_outliers_null",
-            "modelCommonMean",
-            "model_common_mean",
-            "modelCommonVariance",
-            "model_common_variance",
-        ):
-            if pk in out:
-                out[pk] = _coerce_prior_list(out[pk])
-
-        return out
+    def _v_prior_lists(cls, v: Any) -> list[dict[str, Any]]:
+        return _coerce_prior_list(v)
 
     def has_summary_stats(self) -> bool:
         return all(v is not None for v in (self.mean1, self.mean2, self.sd1, self.sd2, self.n1, self.n2))
@@ -1704,7 +1583,7 @@ def _run_robtt_common(
     for dep_idx, dep_col in enumerate(opts.dependent):
         jasp.check_cancelled()
         dep_disp = data.display_name(dep_col)
-        id_prefix = f"{jasp.slug_node_id(f'v{dep_idx}_{dep_disp}')}_" if multi_dep else ""
+        id_prefix = f"{jasp.safe_slug_id('v', dep_disp, dep_idx)}_" if multi_dep else ""
         sub_report = jasp.Report() if multi_dep else report
 
         sub = data.select([dep_col, opts.group])
@@ -1717,7 +1596,7 @@ def _run_robtt_common(
                 title=dep_disp if multi_dep else "Data Validation",
             )
             if multi_dep:
-                report.section(jasp.slug_node_id(f"var_{dep_idx}_{dep_disp}"), dep_disp, sub_report.to_document().nodes)
+                report.section(jasp.safe_slug_id("var", dep_disp, dep_idx), dep_disp, sub_report.to_document().nodes)
             continue
 
         vals_grp1 = prep["vals_grp1"]
@@ -1748,7 +1627,7 @@ def _run_robtt_common(
             except ValueError as exc:
                 sub_report.callout(f"{id_prefix}trunc_err", str(exc), level="error", title="Truncation Error")
                 if multi_dep:
-                    report.section(jasp.slug_node_id(f"var_{dep_idx}_{dep_disp}"), dep_disp, sub_report.to_document().nodes)
+                    report.section(jasp.safe_slug_id("var", dep_disp, dep_idx), dep_disp, sub_report.to_document().nodes)
                 continue
 
         # JASP sign convention: Group 1 = vals_grp1 -> x2; Group 2 = vals_grp2 -> x1
@@ -1770,7 +1649,7 @@ def _run_robtt_common(
         )
 
         if multi_dep:
-            report.section(jasp.slug_node_id(f"var_{dep_idx}_{dep_disp}"), dep_disp, sub_report.to_document().nodes)
+            report.section(jasp.safe_slug_id("var", dep_disp, dep_idx), dep_disp, sub_report.to_document().nodes)
 
     return report
 

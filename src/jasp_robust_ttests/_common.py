@@ -1,8 +1,7 @@
-"""Shared QML unwrapping, safe formula evaluation, prior/model grid builders, and statistical helpers for `jaspRobustTTestsNeo`."""
+"""Shared safe formula evaluation, prior/model grid builders, and statistical helpers for `jaspRobustTTestsNeo`."""
 
 from __future__ import annotations
 
-import ast
 import math
 from typing import Any, Literal, Mapping, Sequence
 
@@ -16,225 +15,25 @@ AnalysisKind = Literal["averaged", "robust", "truncated"]
 PriorRole = Literal["delta", "rho", "nu", "mu", "sigma2"]
 
 
-# ── QML Wire Unwrapping & Coercion ───────────────────────────────────────────
-
-
-def unwrap_jasp_float(val: Any) -> Any:
-    """Recursively unwrap JASP wire float sentinels `{"$jaspFloat": "Inf" | "-Inf" | "NaN"}`."""
-    if isinstance(val, dict):
-        if "$jaspFloat" in val and len(val) == 1:
-            tag = str(val["$jaspFloat"]).strip().lower()
-            if tag in ("inf", "+inf", "infinity", "+infinity"):
-                return math.inf
-            if tag in ("-inf", "-infinity"):
-                return -math.inf
-            if tag in ("nan", "na"):
-                return math.nan
-            try:
-                return float(val["$jaspFloat"])
-            except (TypeError, ValueError):
-                return math.nan
-        return {k: unwrap_jasp_float(v) for k, v in val.items()}
-    if isinstance(val, list):
-        return [unwrap_jasp_float(x) for x in val]
-    return val
-
-
-def unwrap_qml(val: Any) -> Any:
-    """Unwrap `{value, types}` / `{value, optionKey}` / `{"$jaspFloat": ...}` envelopes."""
-    v = unwrap_jasp_float(val)
-    if isinstance(v, dict) and "value" in v and ("types" in v or "optionKey" in v):
-        return unwrap_jasp_float(v["value"])
-    return v
-
-
-def unwrap_component_scalar(val: Any) -> Any:
-    """Unwrap QML `ComponentsList` 1-element list envelopes (e.g. `["0.5"]` -> `"0.5"`)."""
-    v = unwrap_qml(val)
-    while isinstance(v, list) and len(v) == 1:
-        v = unwrap_qml(v[0])
-    if isinstance(v, list) and len(v) == 0:
-        return None
-    return v
-
-
-def coerce_single_str(val: Any, default: str = "") -> str:
-    v = unwrap_component_scalar(val)
-    if v is None:
-        return default
-    if isinstance(v, list):
-        first = unwrap_component_scalar(v[0]) if v else None
-        return str(first) if first is not None else default
-    return str(v)
-
-
-def coerce_str_list(val: Any) -> list[str]:
-    v = unwrap_qml(val)
-    if v is None:
-        return []
-    if isinstance(v, str):
-        return [v] if v else []
-    if isinstance(v, (list, tuple)):
-        out: list[str] = []
-        for item in v:
-            u = unwrap_component_scalar(item)
-            if isinstance(u, str) and u:
-                out.append(u)
-            elif u is not None and not isinstance(u, (dict, list)):
-                s = str(u)
-                if s:
-                    out.append(s)
-        return out
-    return []
-
-
-def coerce_bool(val: Any, default: bool = False) -> bool:
-    v = unwrap_component_scalar(val)
-    if v is None or v == "":
-        return default
-    if isinstance(v, bool):
-        return v
-    if isinstance(v, (int, float)):
-        return bool(v)
-    if isinstance(v, str):
-        s = v.strip().lower()
-        if s in ("true", "1", "yes"):
-            return True
-        if s in ("false", "0", "no", ""):
-            return False
-    return default
-
-
-def coerce_int(val: Any, default: int = 0) -> int:
-    v = unwrap_component_scalar(val)
-    if v is None or v == "":
-        return default
-    try:
-        f = float(v)
-        if not math.isfinite(f):
-            return default
-        return int(round(f))
-    except (TypeError, ValueError):
-        return default
-
-
-def coerce_float(val: Any, default: float = 0.0) -> float:
-    v = unwrap_component_scalar(val)
-    if v is None or v == "":
-        return default
-    if isinstance(v, bool):
-        return float(v)
-    try:
-        return float(v)
-    except (TypeError, ValueError):
-        return default
-
-
-def normalize_ci_level(val: Any, default: float = 0.95) -> float:
-    f = coerce_float(val, default)
-    if not math.isfinite(f) or f <= 0.0:
-        return default
-    if 1.0 < f < 100.0:
-        f = f / 100.0
-    if f >= 1.0:
-        return default
-    return f
-
-
-# ── Safe AST Math Formula Evaluator (for QML FormulaField values) ────────────
-
-
-_SAFE_CONSTANTS: dict[str, float] = {
-    "inf": math.inf,
-    "infinity": math.inf,
-    "nan": math.nan,
-    "pi": math.pi,
-    "e": math.e,
-}
-
-_SAFE_FUNCS: dict[str, Any] = {
-    "sqrt": math.sqrt,
-    "exp": math.exp,
-    "log": math.log,
-    "ln": math.log,
-    "log10": math.log10,
-    "log2": math.log2,
-    "abs": abs,
-    "sin": math.sin,
-    "cos": math.cos,
-    "tan": math.tan,
-    "pow": math.pow,
-}
-
-
-def _eval_ast_node(node: ast.AST) -> float:
-    if isinstance(node, ast.Expression):
-        return _eval_ast_node(node.body)
-    if isinstance(node, ast.Constant):
-        if isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
-            return float(node.value)
-        raise ValueError(f"Unsupported constant in formula: {node.value!r}")
-    if isinstance(node, ast.Name):
-        key = node.id.strip().lower()
-        if key in _SAFE_CONSTANTS:
-            return _SAFE_CONSTANTS[key]
-        raise ValueError(f"Unknown symbol '{node.id}' in formula.")
-    if isinstance(node, ast.UnaryOp):
-        v = _eval_ast_node(node.operand)
-        if isinstance(node.op, ast.UAdd):
-            return +v
-        if isinstance(node.op, ast.USub):
-            return -v
-        raise ValueError("Unsupported unary operator in formula.")
-    if isinstance(node, ast.BinOp):
-        left = _eval_ast_node(node.left)
-        right = _eval_ast_node(node.right)
-        if isinstance(node.op, ast.Add):
-            return left + right
-        if isinstance(node.op, ast.Sub):
-            return left - right
-        if isinstance(node.op, ast.Mult):
-            return left * right
-        if isinstance(node.op, ast.Div):
-            if right == 0.0:
-                raise ValueError("Division by zero in formula.")
-            return left / right
-        if isinstance(node.op, ast.Pow):
-            return math.pow(left, right)
-        raise ValueError("Unsupported binary operator in formula.")
-    if isinstance(node, ast.Call):
-        if not isinstance(node.func, ast.Name) or node.keywords:
-            raise ValueError("Unsupported function call in formula.")
-        fn_name = node.func.id.strip().lower()
-        if fn_name not in _SAFE_FUNCS:
-            raise ValueError(f"Unknown function '{node.func.id}' in formula.")
-        args = [_eval_ast_node(a) for a in node.args]
-        return float(_SAFE_FUNCS[fn_name](*args))
-    raise ValueError("Unsupported expression in formula.")
+# ── Safe Math Formula Evaluator (for QML FormulaField values) ───────────────
 
 
 def safe_eval_formula(val: Any, *, field_name: str = "value", default: float | None = None) -> float:
     """Safely evaluate a numeric or R-style QML `FormulaField` expression (e.g. `1/sqrt(2)`, `-Inf`, `2^3`)."""
-    v = unwrap_component_scalar(val)
+    v = jasp.qml.unwrap_component_scalar(val)
     if v is None or (isinstance(v, str) and not v.strip()):
         if default is not None:
             return float(default)
         raise ValueError(f"Missing numeric value for '{field_name}'.")
-    if isinstance(v, (int, float)) and not isinstance(v, bool):
-        return float(v)
     if isinstance(v, str):
         s = v.strip().replace("∞", "Inf").replace("−", "-")
-        # Support R-style `^` exponentiation inside formulas
-        expr = s.replace("^", "**")
-        try:
-            tree = ast.parse(expr, mode="eval")
-            result = _eval_ast_node(tree)
-        except Exception as exc:
-            raise ValueError(f"Invalid formula for '{field_name}': {v!r} ({exc})") from exc
-        if math.isnan(result):
-            raise ValueError(f"Formula for '{field_name}' evaluated to NaN ({v!r}).")
-        return float(result)
-    raise ValueError(f"Cannot interpret '{field_name}' value {v!r} as a number.")
+        low = s.lower()
+        if low in ("inf", "+inf", "infinity", "+infinity"):
+            return math.inf
+        if low in ("-inf", "-infinity"):
+            return -math.inf
+        v = s
+    return float(jasp.parse_formula_num(v, name=field_name, allow_inf=True))
 
 
 # ── Prior Parsing, Normalization, Engine Mapping & Display Formatting ────────
@@ -277,11 +76,11 @@ def parse_prior_item(raw: Mapping[str, Any], role: PriorRole) -> dict[str, Any]:
     - `engine_spec`: dict/None ready for `jaspbayes_rs.robtt_fit_ensemble`
     - `warnings`: list of clamping warning strings (if any)
     """
-    d = unwrap_qml(raw)
+    d = jasp.qml.unwrap_qml(raw)
     if not isinstance(d, Mapping):
         raise ValueError(f"Invalid prior item for '{role}': expected a mapping.")
 
-    raw_type = coerce_single_str(d.get("type") or d.get("distribution"), default="none").strip().lower()
+    raw_type = jasp.qml.coerce_single_str(d.get("type") or d.get("distribution"), default="none").strip().lower()
     weight = safe_eval_formula(d.get("priorWeight", d.get("prior_weight", 1.0)), field_name="priorWeight", default=1.0)
     if not math.isfinite(weight) or weight <= 0.0:
         raise ValueError(f"Prior weight for '{role}' must be strictly positive (got {weight}).")
