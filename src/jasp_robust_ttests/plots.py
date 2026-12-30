@@ -11,9 +11,9 @@ import polars as pl
 from scipy import stats as sp_stats
 
 import jasp_graphs as jg
-import jaspbayes_rs as jb
+import jasp_stats
 
-from ._common import logsdr_to_rho, rho_to_logsdr, sorted_quantile_allow_inf
+from ._common import import_jaspbayes, logsdr_to_rho, rho_to_logsdr, sorted_quantile_allow_inf
 
 
 # ── Bounded-Aware Smooth Gaussian KDE ────────────────────────────────────────
@@ -26,43 +26,22 @@ def _smooth_kde(
     lower_bound: float | None = None,
     upper_bound: float | None = None,
 ) -> np.ndarray:
-    """Evaluate a smooth Silverman Gaussian KDE with boundary reflection when bounded."""
+    """Evaluate a smooth FFT Gaussian KDE (`jasp_graphs.fft_gaussian_kde`) with boundary reflection."""
     arr = np.asarray(draws, dtype=np.float64)
     arr = arr[np.isfinite(arr)]
     if arr.size < 2:
         return np.zeros_like(grid, dtype=np.float64)
-    sd = float(np.std(arr, ddof=1))
+    sd = jasp_stats.safe_std(arr, ddof=1)
     if not math.isfinite(sd) or sd <= 1e-12:
         return np.zeros_like(grid, dtype=np.float64)
 
-    # Subsample deterministically if huge so KDE stays instantaneous (< 5 ms)
-    if arr.size > 4000:
-        idx = np.linspace(0, arr.size - 1, 4000, dtype=int)
-        arr = np.sort(arr)[idx]
-
-    q75, q25 = np.percentile(arr, [75.0, 25.0])
-    iqr = float(q75 - q25)
-    sigma = min(sd, iqr / 1.349) if iqr > 1e-12 else sd
-    bw = max(0.9 * sigma * (arr.size ** (-0.2)), 1e-6 * max(sd, 1.0))
-
-    # Vectorized chunked kernel evaluation
-    def _eval_at(pts: np.ndarray) -> np.ndarray:
-        out = np.zeros(len(pts), dtype=np.float64)
-        inv_bw = 1.0 / bw
-        norm = 1.0 / (arr.size * bw * math.sqrt(2.0 * math.pi))
-        chunk = 512
-        for start in range(0, arr.size, chunk):
-            sub = arr[start : start + chunk]
-            z = (pts[:, None] - sub[None, :]) * inv_bw
-            out += np.exp(-0.5 * z * z).sum(axis=1)
-        return out * norm
-
-    dens = _eval_at(grid)
+    x_kde, y_kde, _ = jg.fft_gaussian_kde(arr, n_grid=512, cut=4.0)
+    dens = np.interp(grid, x_kde, y_kde, left=0.0, right=0.0)
     if lower_bound is not None and math.isfinite(lower_bound):
-        dens = dens + _eval_at(2.0 * lower_bound - grid)
+        dens = dens + np.interp(2.0 * lower_bound - grid, x_kde, y_kde, left=0.0, right=0.0)
         dens = np.where(grid < lower_bound, 0.0, dens)
     if upper_bound is not None and math.isfinite(upper_bound):
-        dens = dens + _eval_at(2.0 * upper_bound - grid)
+        dens = dens + np.interp(2.0 * upper_bound - grid, x_kde, y_kde, left=0.0, right=0.0)
         dens = np.where(grid > upper_bound, 0.0, dens)
     return np.maximum(dens, 0.0)
 
@@ -82,6 +61,7 @@ def eval_prior_density_on_grid(
     if dist in ("none", "spike", "point", "jeffreys_mu", "jeffreys_sigma2"):
         return np.zeros_like(grid, dtype=np.float64)
 
+    jb = import_jaspbayes("Robust Bayesian T-Tests prior density")
     params = [float(p) for p in prior_spec.get("params", [])]
     bt = [int(v) for v in prior_spec.get("bounds_type", [0, 0])]
     sb = [float(v) for v in prior_spec.get("stan_bounds", [999.0, 999.0])]
@@ -711,22 +691,19 @@ def mcmc_trace_plot(
 
 
 def _chain_acf(x: np.ndarray, max_lag: int) -> np.ndarray:
-    """Exact normalized autocorrelation for lags `0..max_lag` using FFT."""
+    """Exact normalized autocorrelation for lags `0..max_lag` via `jasp_stats.compute_sample_acf`."""
     arr = np.asarray(x, dtype=np.float64)
     arr = arr[np.isfinite(arr)]
-    n = arr.size
-    if n < 2:
-        return np.zeros(max_lag + 1, dtype=np.float64)
-    centered = arr - float(np.mean(arr))
-    var = float(np.dot(centered, centered))
-    if not math.isfinite(var) or var <= 1e-18:
-        out = np.zeros(max_lag + 1, dtype=np.float64)
+    out = np.zeros(max_lag + 1, dtype=np.float64)
+    if arr.size < 2:
+        return out
+    _, acf = jasp_stats.compute_sample_acf(arr, max_lag=max_lag)
+    if not bool(np.all(np.isfinite(acf))):
         out[0] = 1.0
         return out
-    n_fft = 1 << (2 * n - 1).bit_length()
-    spec = np.fft.rfft(centered, n=n_fft)
-    ac = np.fft.irfft(spec * np.conjugate(spec), n=n_fft)[: max_lag + 1]
-    return np.clip(ac / var, -1.0, 1.0)
+    k = min(len(acf), max_lag + 1)
+    out[:k] = np.clip(acf[:k], -1.0, 1.0)
+    return out
 
 
 def mcmc_acf_plot(

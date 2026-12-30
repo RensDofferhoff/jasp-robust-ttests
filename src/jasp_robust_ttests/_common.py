@@ -10,9 +10,15 @@ import polars as pl
 from scipy.special import expit
 
 import jasp
+import jasp_bayes as jbayes
+import jasp_stats
 
 AnalysisKind = Literal["averaged", "robust", "truncated"]
 PriorRole = Literal["delta", "rho", "nu", "mu", "sigma2"]
+
+
+def import_jaspbayes(context: str = "Robust Bayesian T-Tests") -> Any:
+    return jbayes.import_jaspbayes(context)
 
 
 # ── Safe Math Formula Evaluator (for QML FormulaField values) ───────────────
@@ -487,17 +493,8 @@ def build_ensemble_model_grid(
 
 
 def ordered_group_levels(series: pl.Series) -> list[str]:
-    """Extract non-null factor levels preserving `pl.Enum` / `pl.Categorical` order (never alphabetical sort)."""
-    if isinstance(series.dtype, (pl.Enum, pl.Categorical)):
-        return jasp.factor_levels(series, observed_only=True)
-    non_null = series.drop_nulls()
-    if non_null.len() == 0:
-        return []
-    if non_null.dtype.is_numeric():
-        vals = sorted({v for v in non_null.to_list() if v is not None})
-        return [str(v) for v in vals]
-    vals_s = sorted({str(v) for v in non_null.to_list() if v is not None})
-    return vals_s
+    """Extract non-null factor levels preserving `pl.Enum` / `pl.Categorical` order via `jasp.factor_levels`."""
+    return jasp.factor_levels(series, observed_only=True)
 
 
 def compute_truncation_bounds(
@@ -532,8 +529,7 @@ def compute_truncation_bounds(
             both = np.concatenate([vals_grp1, vals_grp2])
             if len(both) < 2:
                 raise ValueError("At least 2 observations are required for SD-based truncation.")
-            m = float(np.mean(both))
-            s = float(np.std(both, ddof=1))
+            m, s = jasp_stats.safe_mean_and_std(both, ddof=1)
             if not math.isfinite(s) or s <= 0.0:
                 raise ValueError("Cannot apply SD-based truncation when sample standard deviation is 0.")
             tb = (m - k * s, m + k * s)
@@ -546,12 +542,10 @@ def compute_truncation_bounds(
             raise ValueError("Per-sample truncation standard deviation multipliers must be finite and > 0.")
         if len(vals_grp1) < 2 or len(vals_grp2) < 2:
             raise ValueError("Each group requires at least 2 observations for per-sample SD truncation.")
-        s1 = float(np.std(vals_grp1, ddof=1))
-        s2 = float(np.std(vals_grp2, ddof=1))
+        m1, s1 = jasp_stats.safe_mean_and_std(vals_grp1, ddof=1)
+        m2, s2 = jasp_stats.safe_mean_and_std(vals_grp2, ddof=1)
         if not math.isfinite(s1) or s1 <= 0.0 or not math.isfinite(s2) or s2 <= 0.0:
             raise ValueError("Cannot apply per-sample SD truncation when a group has zero variance.")
-        m1 = float(np.mean(vals_grp1))
-        m2 = float(np.mean(vals_grp2))
         trunc_grp1 = (m1 - k1 * s1, m1 + k1 * s1)
         trunc_grp2 = (m2 - k2 * s2, m2 + k2 * s2)
         return trunc_grp2, trunc_grp1

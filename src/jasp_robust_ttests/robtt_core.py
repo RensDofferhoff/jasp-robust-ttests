@@ -11,13 +11,14 @@ from pydantic import Field, field_validator
 
 import jasp
 import jasp_graphs as jg
-import jaspbayes_rs as jb
+import jasp_stats
 
 from ._common import (
     AnalysisKind,
     build_ensemble_model_grid,
     compute_truncation_bounds,
     format_prior_label,
+    import_jaspbayes,
     ordered_group_levels,
     parse_prior_item,
     rho_to_logsdr,
@@ -242,7 +243,7 @@ def prepare_robtt_data_step(
         return {"error": f"No observations found in '{dep_disp}'."}
 
     grp_series = df.get_column(group)
-    dep_series = df.get_column(dep).cast(pl.Float64, strict=False)
+    dep_series = jasp.series_to_numeric(df.get_column(dep))
 
     # Preserve full factor ordering before row filtering
     full_levels = ordered_group_levels(grp_series)
@@ -288,8 +289,8 @@ def prepare_robtt_data_step(
 
     arr1 = np.asarray(vals1, dtype=np.float64)
     arr2 = np.asarray(vals2, dtype=np.float64)
-    sd1 = float(np.std(arr1, ddof=1))
-    sd2 = float(np.std(arr2, ddof=1))
+    sd1 = jasp_stats.safe_std(arr1, ddof=1)
+    sd2 = jasp_stats.safe_std(arr2, ddof=1)
     if sd1 == 0.0 and sd2 == 0.0:
         return {
             "error": f"The variance in '{dep_disp}' is equal to 0 in both groups of '{grp_disp}'."
@@ -327,6 +328,7 @@ def fit_robtt_ensemble_step(
     are intentionally excluded from the arguments so UI changes hit CAS in milliseconds.
     """
     jasp.check_cancelled()
+    jb = import_jaspbayes("Robust Bayesian T-Tests ensemble")
     data_dict: dict[str, Any] = {}
     if summary_stats is not None:
         data_dict.update(summary_stats)
@@ -376,6 +378,7 @@ def fit_robtt_model_chains_step(
 ) -> dict[str, Any]:
     """Fit one individual RoBTT model with exact ensemble-derived seed to retrieve per-chain MCMC draws."""
     jasp.check_cancelled()
+    jb = import_jaspbayes("Robust Bayesian T-Tests model chains")
     data_dict: dict[str, Any] = {}
     if summary_stats is not None:
         data_dict.update(summary_stats)
