@@ -1,0 +1,27 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "jasp-robust-ttests"
+version = "0.1.0"
+description = "Robust, Model-Averaged, and Truncated Bayesian T-Tests module for NEO JASP (`jaspRobustTTestsNeo`), powered by jasp-sdk, jasp-graphs, jasp-stats, numpy/scipy/polars, and jaspbayes-rs."
+requires-python = ">=3.12"
+dependencies = [
+    "jasp-bayes",
+    "jasp-graphs",
+    "jasp-sdk",
+    "jasp-stats",
+    "numpy>=2.0",
+    "polars>=1.15",
+    "scipy>=1.14",
+]
+
+[project.entry-points."jasp.modules"]
+jasp_robust_ttests = "jasp_robust_ttests:MODULE"
+
+[project.urls]
+Repository = "https://github.com/RensDofferhoff/jasp-robust-ttests"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/jasp_robust_ttests"]
