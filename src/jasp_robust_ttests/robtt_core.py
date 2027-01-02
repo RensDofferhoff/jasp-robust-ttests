@@ -1427,7 +1427,14 @@ def _emit_single_variable_results(
                             par_rep.plot(
                                 f"{id_prefix}diag_m{m_num}_{par}_trace",
                                 "Trace plots",
-                                mcmc_trace_plot(chains_plot, parameter_label=par_lbl, width=pw, height=ph),
+                                mcmc_trace_plot(
+                                    chains_plot,
+                                    parameter_label=par_lbl,
+                                    warmup=int(opts.mcmc_adaptation),
+                                    thin=int(opts.mcmc_thin),
+                                    width=pw,
+                                    height=ph,
+                                ),
                                 width=pw,
                                 height=ph,
                             )

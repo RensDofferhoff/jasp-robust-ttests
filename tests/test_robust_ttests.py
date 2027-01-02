@@ -799,3 +799,62 @@ def test_all_twelve_prior_types_custom_ci_and_non_normal_families(oracle: dict[s
     jt.assert_valid_document(r_ln.document)
     ov_ln = r_ln.table("models_overview").rows
     assert ov_ln is not None and all(r["distribution"] == "lognormal" for r in ov_ln)
+
+
+def test_mcmc_trace_plot_inline_and_non_empty_for_large_chains(tmp_path: Path) -> None:
+    """Verify MCMC trace plots stay strictly inline (no .arrow URL sidecar) and preserve spikes for 2x4000 & 4x5000 chains."""
+    import jasp
+    from jasp_robust_ttests.plots import mcmc_trace_plot
+
+    rng = np.random.default_rng(101)
+
+    # 1. Match bma_clean_full_plots_diag: 2 chains x 4000 draws, warmup=1000, thin=1
+    chains_2x4k = rng.normal(0.5, 0.25, size=(2, 4000))
+    chains_2x4k[0, 1234] = 3.25
+    chains_2x4k[1, 2789] = -2.15
+    chart_2x4k = mcmc_trace_plot(
+        chains_2x4k,
+        parameter_label="Effect size (δ)",
+        warmup=1000,
+        thin=1,
+        width=420,
+        height=273,
+    )
+    rep = jasp.Report()
+    rep.plot("diag_m4_delta_trace", "Trace plots", chart_2x4k, width=420, height=273, output_dir=tmp_path)
+    doc = rep.to_document()
+    jt.assert_valid_document(doc)
+
+    plot_node = next(n for n in doc.nodes if n.id == "diag_m4_delta_trace")
+    spec = plot_node.spec
+    assert "url" not in spec.get("data", {}), "Trace plot must stay inline and never emit an external .arrow URL"
+    datasets = spec.get("datasets") or {}
+    assert datasets, "Expected inline datasets in Altair trace spec"
+    rows = next(iter(datasets.values()))
+    assert 0 < len(rows) <= 2400
+    assert spec["encoding"]["x"]["scale"]["zero"] is False
+    chains_seen = {r["chain"] for r in rows}
+    assert chains_seen == {"Chain 1", "Chain 2"}
+    c1_rows = [r for r in rows if r["chain"] == "Chain 1"]
+    c2_rows = [r for r in rows if r["chain"] == "Chain 2"]
+    assert all(c1_rows[i]["iter"] < c1_rows[i + 1]["iter"] for i in range(len(c1_rows) - 1))
+    assert min(r["iter"] for r in rows) >= 1001
+    assert max(r["iter"] for r in rows) <= 5000
+    assert max(r["value"] for r in c1_rows) == pytest.approx(3.25)
+    assert min(r["value"] for r in c2_rows) == pytest.approx(-2.15)
+    assert list(tmp_path.glob("plotdata_*.arrow")) == []
+
+    # 2. Default 4 chains x 5000 draws with thin=2 also stays <= 2400 rows inline
+    chains_4x5k = rng.normal(0.0, 1.0, size=(4, 5000))
+    chart_4x5k = mcmc_trace_plot(chains_4x5k, parameter_label="Effect size (δ)", warmup=500, thin=2)
+    rep2 = jasp.Report()
+    rep2.plot("diag_4x5k_trace", "Trace plots", chart_4x5k, output_dir=tmp_path)
+    doc2 = rep2.to_document()
+    spec2 = next(n for n in doc2.nodes if n.id == "diag_4x5k_trace").spec
+    assert "url" not in spec2.get("data", {})
+    rows2 = next(iter(spec2["datasets"].values()))
+    assert 0 < len(rows2) <= 2400
+    assert {r["chain"] for r in rows2} == {"Chain 1", "Chain 2", "Chain 3", "Chain 4"}
+    assert min(r["iter"] for r in rows2) >= 501
+    assert max(r["iter"] for r in rows2) <= 500 + 1 + 4999 * 2
+    assert list(tmp_path.glob("plotdata_*.arrow")) == []

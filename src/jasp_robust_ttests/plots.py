@@ -649,37 +649,87 @@ def individual_models_forest_plot(
 # ── 4. MCMC Diagnostics Plots (Trace, Autocorrelation, Chain Densities) ──────
 
 
+def _downsample_chain_minmax(
+    iters: np.ndarray,
+    vals: np.ndarray,
+    max_points: int,
+) -> tuple[list[int], list[float]]:
+    """Keep all finite draws if `<= max_points`, else preserve per-bucket min/max spikes in chronological order."""
+    mask = np.isfinite(vals)
+    fin_iters = iters[mask]
+    fin_vals = vals[mask]
+    n_fin = int(fin_vals.size)
+    if n_fin == 0:
+        return [], []
+    if n_fin <= max_points:
+        return fin_iters.tolist(), [float(v) for v in fin_vals.tolist()]
+
+    n_buckets = max(1, int(max_points) // 2)
+    edges = np.linspace(0, n_fin, n_buckets + 1, dtype=int)
+    out_iters: list[int] = []
+    out_vals: list[float] = []
+    for b in range(n_buckets):
+        s = int(edges[b])
+        e = int(edges[b + 1])
+        if e <= s:
+            continue
+        seg = fin_vals[s:e]
+        i_min = s + int(np.argmin(seg))
+        i_max = s + int(np.argmax(seg))
+        if i_min == i_max:
+            out_iters.append(int(fin_iters[i_min]))
+            out_vals.append(float(fin_vals[i_min]))
+        elif i_min < i_max:
+            out_iters.append(int(fin_iters[i_min]))
+            out_vals.append(float(fin_vals[i_min]))
+            out_iters.append(int(fin_iters[i_max]))
+            out_vals.append(float(fin_vals[i_max]))
+        else:
+            out_iters.append(int(fin_iters[i_max]))
+            out_vals.append(float(fin_vals[i_max]))
+            out_iters.append(int(fin_iters[i_min]))
+            out_vals.append(float(fin_vals[i_min]))
+    return out_iters, out_vals
+
+
 def mcmc_trace_plot(
     chains_2d: np.ndarray,
     *,
     parameter_label: str,
+    warmup: int = 0,
+    thin: int = 1,
+    max_total_points: int = 2400,
     width: int = 440,
     height: int = 280,
 ) -> alt.Chart:
-    """Build a multi-chain MCMC trace plot (uniformly downsampled if > 1500 draws/chain)."""
+    """Build a multi-chain MCMC trace plot kept strictly inline (`<= max_total_points` rows across all chains)."""
     n_chains, n_draws = chains_2d.shape
-    step = max(1, n_draws // 1500)
-    iters = np.arange(1, n_draws + 1, step, dtype=int)
+    eff_warmup = max(0, int(warmup))
+    eff_thin = max(1, int(thin))
+    iters = eff_warmup + 1 + np.arange(n_draws, dtype=int) * eff_thin
+    max_per_chain = max(2, int(max_total_points) // max(1, n_chains))
+
     rows_iter: list[int] = []
     rows_val: list[float] = []
     rows_chain: list[str] = []
+    chain_order = [f"Chain {c + 1}" for c in range(n_chains)]
     for c in range(n_chains):
-        sub = chains_2d[c, ::step]
-        cname = f"Chain {c + 1}"
-        for it, val in zip(iters.tolist(), sub.tolist()):
-            if math.isfinite(val):
-                rows_iter.append(it)
-                rows_val.append(float(val))
-                rows_chain.append(cname)
+        c_iters, c_vals = _downsample_chain_minmax(iters, chains_2d[c], max_per_chain)
+        if not c_iters:
+            continue
+        cname = chain_order[c]
+        rows_iter.extend(c_iters)
+        rows_val.extend(c_vals)
+        rows_chain.extend([cname] * len(c_iters))
     df = pl.DataFrame({"iter": rows_iter, "value": rows_val, "chain": rows_chain})
     lbl = jg.decode_label(parameter_label)
     return (
         alt.Chart(df)
         .mark_line(strokeWidth=1.0, opacity=0.78, clip=True)
         .encode(
-            x=alt.X("iter:Q", title="Iteration"),
+            x=alt.X("iter:Q", title="Iteration", scale=alt.Scale(zero=False)),
             y=alt.Y("value:Q", title=lbl, scale=alt.Scale(zero=False)),
-            color=alt.Color("chain:N", title="Chain"),
+            color=alt.Color("chain:N", title="Chain", sort=chain_order),
             tooltip=[
                 alt.Tooltip("chain:N", title="Chain"),
                 alt.Tooltip("iter:Q", title="Iteration"),
