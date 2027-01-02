@@ -301,14 +301,22 @@ def posterior_and_prior_plot(
     prior_spikes: dict[float, float] = {}
     post_spikes: dict[float, float] = {}
     prior_cont_models: list[tuple[Mapping[str, Any], float]] = []
+    has_nu_normal_spike = False
+    post_nu_normal_prob = 0.0
 
     for (meta, _), pw, postw in zip(selected_pairs, prior_w.tolist(), post_w.tolist()):
         pspec = meta[prior_key]
         dist = str(pspec.get("distribution", "none")).lower()
         if dist == "none":
-            # Normal models correspond to nu = +inf (not plotted on finite axis, tracked as mass)
-            prior_spikes[math.inf] = prior_spikes.get(math.inf, 0.0) + pw
-            post_spikes[math.inf] = post_spikes.get(math.inf, 0.0) + postw
+            if parameter == "nu":
+                # Classic RoBTT maps Normal models (nu = +inf) to a discrete spike at nu = 0
+                has_nu_normal_spike = True
+                prior_spikes[0.0] = prior_spikes.get(0.0, 0.0) + pw
+                post_spikes[0.0] = post_spikes.get(0.0, 0.0) + postw
+                post_nu_normal_prob += postw
+            else:
+                prior_spikes[math.inf] = prior_spikes.get(math.inf, 0.0) + pw
+                post_spikes[math.inf] = post_spikes.get(math.inf, 0.0) + postw
         elif dist in ("spike", "point"):
             loc = float(pspec["params"][0])
             if parameter == "rho" and transform_rho:
@@ -331,6 +339,8 @@ def posterior_and_prior_plot(
     finite_spike_locs = [k for k in set(prior_spikes.keys()) | set(post_spikes.keys()) if math.isfinite(k)]
     is_spike_draw = np.zeros(plot_draws.size, dtype=bool)
     for sloc in finite_spike_locs:
+        if parameter == "nu" and has_nu_normal_spike and abs(sloc) <= 1e-12:
+            continue
         is_spike_draw |= np.abs(plot_draws - sloc) <= 1e-9
     cont_draws = plot_draws[~is_spike_draw]
 
@@ -346,6 +356,8 @@ def posterior_and_prior_plot(
         lo_candidates.append(float(q_lo) - 0.15 * span)
         hi_candidates.append(float(q_hi) + 0.15 * span)
     for sloc in finite_spike_locs:
+        if parameter == "nu" and has_nu_normal_spike and abs(sloc) <= 1e-12:
+            continue
         lo_candidates.append(sloc - 0.25)
         hi_candidates.append(sloc + 0.25)
     if not lo_candidates:
@@ -367,9 +379,13 @@ def posterior_and_prior_plot(
             x_lo, x_hi = mid - 0.5, mid + 0.5
         lb_kde, ub_kde = None, None
     elif parameter == "nu":
-        x_lo = 2.0
-        x_hi = max(hi_candidates) if hi_candidates else 15.0
-        x_hi = max(x_hi, 6.0)
+        x_lo = 0.0 if has_nu_normal_spike else 2.0
+        x_hi = max(hi_candidates) if hi_candidates else 8.0
+        x_hi = max(x_hi, 8.0)
+        if has_nu_normal_spike and x_hi > 8.05:
+            nice_brks = [float(v) for v in jg.pretty_breaks(0.0, float(x_hi), n=5) if v >= 0.0]
+            if nice_brks and nice_brks[-1] >= x_hi:
+                x_hi = float(nice_brks[-1])
         lb_kde, ub_kde = 2.0, None
     else:
         if show_prior and prior_cont_models:
@@ -387,19 +403,37 @@ def posterior_and_prior_plot(
             x_lo, x_hi = mid - 0.5, mid + 0.5
         lb_kde, ub_kde = None, None
 
-    eps = 1e-4 * (x_hi - x_lo)
-    grid = np.linspace(x_lo + eps, x_hi - eps, 280)
+    if parameter == "nu":
+        cont_lo = 2.0
+        eps = 1e-4 * max(x_hi - cont_lo, 1.0)
+        grid_inner = np.linspace(cont_lo + eps, x_hi - eps, 280)
+        post_inner = np.zeros_like(grid_inner)
+        if cont_draws.size >= 2 and p_post_cont > 1e-9:
+            post_inner = _smooth_kde(cont_draws, grid_inner, lower_bound=lb_kde, upper_bound=ub_kde) * p_post_cont
+        prior_inner = np.zeros_like(grid_inner)
+        if show_prior and prior_cont_models and p_prior_cont > 1e-9:
+            for pspec, pw in prior_cont_models:
+                prior_inner += eval_prior_density_on_grid(
+                    pspec, grid_inner, parameter=parameter, transform_rho=transform_rho
+                ) * pw
+        # Anchor Student-t slab cleanly at (2.0, 0.0) so curves rise from 0 at nu = 2 and leave [0, 2) open
+        grid = np.concatenate((np.array([cont_lo], dtype=np.float64), grid_inner))
+        post_dens = np.concatenate((np.array([0.0], dtype=np.float64), post_inner))
+        prior_dens = np.concatenate((np.array([0.0], dtype=np.float64), prior_inner))
+    else:
+        eps = 1e-4 * (x_hi - x_lo)
+        grid = np.linspace(x_lo + eps, x_hi - eps, 280)
 
-    post_dens = np.zeros_like(grid)
-    if cont_draws.size >= 2 and p_post_cont > 1e-9:
-        post_dens = _smooth_kde(cont_draws, grid, lower_bound=lb_kde, upper_bound=ub_kde) * p_post_cont
+        post_dens = np.zeros_like(grid)
+        if cont_draws.size >= 2 and p_post_cont > 1e-9:
+            post_dens = _smooth_kde(cont_draws, grid, lower_bound=lb_kde, upper_bound=ub_kde) * p_post_cont
 
-    prior_dens = np.zeros_like(grid)
-    if show_prior and prior_cont_models and p_prior_cont > 1e-9:
-        for pspec, pw in prior_cont_models:
-            prior_dens += eval_prior_density_on_grid(
-                pspec, grid, parameter=parameter, transform_rho=transform_rho
-            ) * pw
+        prior_dens = np.zeros_like(grid)
+        if show_prior and prior_cont_models and p_prior_cont > 1e-9:
+            for pspec, pw in prior_cont_models:
+                prior_dens += eval_prior_density_on_grid(
+                    pspec, grid, parameter=parameter, transform_rho=transform_rho
+                ) * pw
 
     has_cont_curve = bool(float(np.max(post_dens)) > 1e-9 or (show_prior and float(np.max(prior_dens)) > 1e-9))
     max_curve_y = max(float(np.max(post_dens)), float(np.max(prior_dens)) if show_prior else 0.0)
@@ -408,7 +442,7 @@ def posterior_and_prior_plot(
     # Summary quantiles for CrI bar (only when finite)
     alpha = 0.5 * (1.0 - min(max(ci_width, 0.0), 1.0))
     ci_lo = ci_hi = med = None
-    if plot_draws.size > 0 and (parameter != "nu" or post_spikes.get(math.inf, 0.0) < 1.0 - alpha):
+    if plot_draws.size > 0 and (parameter != "nu" or post_nu_normal_prob < 1.0 - alpha):
         # Compute CrI on all draws (including +inf for nu if present)
         if parameter == "nu" and np.any(np.isposinf(raw_draws)):
             s_all = np.sort(raw_draws)
@@ -432,13 +466,14 @@ def posterior_and_prior_plot(
     for sloc in sorted(finite_spike_locs):
         p_post_s = post_spikes.get(sloc, 0.0)
         p_prior_s = prior_spikes.get(sloc, 0.0)
+        is_nu_zero_spike = parameter == "nu" and has_nu_normal_spike and abs(sloc) <= 1e-12
         loc_rows: list[dict[str, Any]] = []
-        if p_post_s > 1e-6:
+        if p_post_s > 1e-6 or (is_nu_zero_spike and p_prior_s > 1e-6):
             loc_rows.append(
                 {
                     "x": float(sloc),
                     "y0": 0.0,
-                    "prob": float(p_post_s),
+                    "prob": float(max(0.0, p_post_s)),
                     "curve": "Posterior",
                 }
             )
@@ -458,8 +493,15 @@ def posterior_and_prior_plot(
     has_spikes = len(spike_rows) > 0
     is_dual_axis = has_cont_curve and has_spikes
 
-    x_scale = alt.Scale(domain=[float(x_lo), float(x_hi)], zero=False)
-    x_enc = alt.X("x:Q", axis=alt.Axis(title=x_title, tickCount=6), scale=x_scale)
+    if parameter == "nu" and has_nu_normal_spike:
+        nu_ticks = [0.0, 2.0, 4.0, 6.0, 8.0] if x_hi <= 8.05 else [float(v) for v in jg.pretty_breaks(0.0, float(x_hi), n=5) if 0.0 <= v <= x_hi + 1e-6]
+        if 0.0 not in nu_ticks:
+            nu_ticks = [0.0] + nu_ticks
+        x_scale = alt.Scale(domain=[0.0, float(x_hi)], zero=False, nice=False)
+        x_enc = alt.X("x:Q", axis=alt.Axis(title=x_title, values=nu_ticks), scale=x_scale)
+    else:
+        x_scale = alt.Scale(domain=[float(x_lo), float(x_hi)], zero=False)
+        x_enc = alt.X("x:Q", axis=alt.Axis(title=x_title, tickCount=6), scale=x_scale)
 
     curve_domain = ["Posterior", "Prior"] if show_prior else ["Posterior"]
     dash_range = [[1, 0], [6, 4]] if show_prior else [[1, 0]]

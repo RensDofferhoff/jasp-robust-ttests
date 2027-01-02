@@ -924,3 +924,96 @@ def test_wave8_dual_axis_probability_spikes_and_widened_x_domains() -> None:
     assert rho_line["encoding"]["x"]["scale"]["domain"][0] <= -3.0
     assert rho_line["encoding"]["x"]["scale"]["domain"][1] >= 3.0
 
+
+def test_wave9_nu_spike_and_slab_zero_point_mass_and_dual_axis() -> None:
+    """Wave 9 regression: model-averaged nu includes discrete Normal point-mass spike at nu = 0,
+    secondary right-hand Probability y-axis (grid=False), [0, 8+] x-range, and preserved CrI annotation.
+    """
+    from jasp_robust_ttests.plots import posterior_and_prior_plot
+
+    rng = np.random.default_rng(201)
+    meta_models = [
+        {
+            "is_delta_null": False,
+            "is_rho_null": True,
+            "is_nu_null": True,
+            "prior_delta": {"distribution": "normal", "params": [0.0, 1.0], "bounds": [-math.inf, math.inf]},
+            "prior_rho": {"distribution": "spike", "params": [0.5], "bounds": [0.0, 1.0]},
+            "prior_nu": {"distribution": "none", "params": [], "bounds": [0.0, math.inf]},
+        },
+        {
+            "is_delta_null": False,
+            "is_rho_null": True,
+            "is_nu_null": False,
+            "prior_delta": {"distribution": "normal", "params": [0.0, 1.0], "bounds": [-math.inf, math.inf]},
+            "prior_rho": {"distribution": "spike", "params": [0.5], "bounds": [0.0, 1.0]},
+            "prior_nu": {"distribution": "exponential", "params": [1.0], "bounds": [0.0, math.inf], "bounds_type": [1, 0], "stan_bounds": [0.0, 999.0]},
+        },
+    ]
+
+    # 1. Outlier-dominated averaged nu: prior P(Normal) = 0.50, posterior P(Normal | data) ~ 0.00
+    nu_draws_out = 2.0 + rng.exponential(scale=0.45, size=1000)
+    sp_out = posterior_and_prior_plot(
+        nu_draws_out,
+        meta_models,
+        [{"prior_prob": 0.50, "post_prob": 0.0}, {"prior_prob": 0.50, "post_prob": 1.0}],
+        parameter="nu",
+        conditional=False,
+        show_prior=True,
+    ).to_dict()
+    assert sp_out["resolve"]["scale"]["y"] == "independent"
+    dens_line = sp_out["layer"][0]["layer"][1]
+    assert dens_line["encoding"]["x"]["scale"]["domain"] == [0.0, 8.0]
+    assert dens_line["encoding"]["x"]["axis"]["values"] == [0.0, 2.0, 4.0, 6.0, 8.0]
+    assert "median =" in sp_out["title"]["text"] and "95% CI:" in sp_out["title"]["text"]
+
+    # Continuous curves stay on [2, 8] anchored at (2.0, 0.0)
+    curve_ds = sp_out["datasets"][dens_line["data"]["name"]]
+    post_pts = [r for r in curve_ds if r["curve"] == "Posterior"]
+    assert post_pts[0]["x"] == pytest.approx(2.0) and post_pts[0]["y"] == pytest.approx(0.0)
+    assert all(r["x"] >= 2.0 for r in curve_ds)
+
+    # Spike layer at x = 0 has right-hand Probability axis with grid=False and both Prior (0.5) & Posterior (0.0)
+    prob_arrow = sp_out["layer"][1]["layer"][1]
+    assert prob_arrow["mark"]["shape"] == "triangle-up"
+    assert prob_arrow["encoding"]["y"]["axis"]["orient"] == "right"
+    assert prob_arrow["encoding"]["y"]["axis"]["grid"] is False
+    assert prob_arrow["encoding"]["y"]["axis"]["title"] == "Probability"
+    sp_data_name = (prob_arrow.get("data") or sp_out["layer"][1]["data"])["name"]
+    sp_rows = sp_out["datasets"][sp_data_name]
+    by_curve = {r["curve"]: r for r in sp_rows}
+    assert set(by_curve.keys()) == {"Prior", "Posterior"}
+    assert by_curve["Prior"]["x"] == pytest.approx(0.0) and by_curve["Prior"]["prob"] == pytest.approx(0.50)
+    assert by_curve["Posterior"]["x"] == pytest.approx(0.0) and by_curve["Posterior"]["prob"] == pytest.approx(0.0)
+
+    # 2. Gaussian-dominated averaged nu: both Prior (0.50) and Posterior (0.78) spikes are nonzero, ordered taller-first
+    nu_draws_g = np.concatenate([np.full(780, math.inf), 2.0 + rng.exponential(scale=1.0, size=220)])
+    sp_g = posterior_and_prior_plot(
+        nu_draws_g,
+        meta_models,
+        [{"prior_prob": 0.50, "post_prob": 0.78}, {"prior_prob": 0.50, "post_prob": 0.22}],
+        parameter="nu",
+        conditional=False,
+        show_prior=True,
+    ).to_dict()
+    assert sp_g["resolve"]["scale"]["y"] == "independent"
+    g_arrow = sp_g["layer"][1]["layer"][1]
+    g_data_name = (g_arrow.get("data") or sp_g["layer"][1]["data"])["name"]
+    g_rows = sp_g["datasets"][g_data_name]
+    assert [r["curve"] for r in g_rows] == ["Posterior", "Prior"]
+    assert g_rows[0]["prob"] == pytest.approx(0.78) and g_rows[1]["prob"] == pytest.approx(0.50)
+
+    # 3. Conditional nu omits the nu = 0 spike and starts at x = 2.0 through >= 8.0
+    sp_cond = posterior_and_prior_plot(
+        nu_draws_out,
+        meta_models,
+        [{"prior_prob": 0.50, "post_prob": 0.0}, {"prior_prob": 0.50, "post_prob": 1.0}],
+        parameter="nu",
+        conditional=True,
+        show_prior=True,
+    ).to_dict()
+    assert sp_cond.get("resolve", {}).get("scale", {}).get("y") != "independent"
+    cond_line = sp_cond["layer"][1]
+    assert cond_line["encoding"]["x"]["scale"]["domain"][0] == pytest.approx(2.0)
+    assert cond_line["encoding"]["x"]["scale"]["domain"][1] >= 8.0
+
