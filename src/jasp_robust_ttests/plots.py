@@ -358,8 +358,10 @@ def posterior_and_prior_plot(
         x_lo, x_hi = 0.0, 1.0
         lb_kde, ub_kde = 0.0, 1.0
     elif parameter == "rho" and transform_rho:
-        x_lo = max(-4.0, min(lo_candidates) if lo_candidates else -3.0)
-        x_hi = min(4.0, max(hi_candidates) if hi_candidates else 3.0)
+        lo_all = lo_candidates + ([-3.0] if (show_prior or prior_cont_models) else [])
+        hi_all = hi_candidates + ([3.0] if (show_prior or prior_cont_models) else [])
+        x_lo = max(-5.0, min(lo_all) if lo_all else -3.0)
+        x_hi = min(5.0, max(hi_all) if hi_all else 3.0)
         if x_hi - x_lo < 0.5:
             mid = 0.5 * (x_lo + x_hi)
             x_lo, x_hi = mid - 0.5, mid + 0.5
@@ -370,8 +372,16 @@ def posterior_and_prior_plot(
         x_hi = max(x_hi, 6.0)
         lb_kde, ub_kde = 2.0, None
     else:
-        x_lo = min(lo_candidates) if lo_candidates else -3.0
-        x_hi = max(hi_candidates) if hi_candidates else 3.0
+        if show_prior and prior_cont_models:
+            for pspec, _ in prior_cont_models:
+                bounds = pspec.get("bounds", [-math.inf, math.inf])
+                b_lo, b_hi = float(bounds[0]), float(bounds[1])
+                if b_lo < 0.0:
+                    lo_candidates.append(max(b_lo, -2.5) if math.isfinite(b_lo) else -2.5)
+                if b_hi > 0.0:
+                    hi_candidates.append(min(b_hi, 2.5) if math.isfinite(b_hi) else 2.5)
+        x_lo = min(lo_candidates) if lo_candidates else -2.5
+        x_hi = max(hi_candidates) if hi_candidates else 2.5
         if x_hi - x_lo < 0.2:
             mid = 0.5 * (x_lo + x_hi)
             x_lo, x_hi = mid - 0.5, mid + 0.5
@@ -394,7 +404,6 @@ def posterior_and_prior_plot(
     has_cont_curve = bool(float(np.max(post_dens)) > 1e-9 or (show_prior and float(np.max(prior_dens)) > 1e-9))
     max_curve_y = max(float(np.max(post_dens)), float(np.max(prior_dens)) if show_prior else 0.0)
     y_ref_scale = max_curve_y if has_cont_curve else 1.0
-    y_title = "Density" if has_cont_curve else "Probability"
 
     # Summary quantiles for CrI bar (only when finite)
     alpha = 0.5 * (1.0 - min(max(ci_width, 0.0), 1.0))
@@ -415,31 +424,72 @@ def posterior_and_prior_plot(
             ci_lo = float(np.quantile(plot_draws, alpha))
             ci_hi = float(np.quantile(plot_draws, 1.0 - alpha))
 
-    y_top = y_ref_scale * (1.24 if (ci_lo is not None and ci_hi is not None) else 1.12)
+    has_cri = ci_lo is not None and ci_hi is not None and math.isfinite(ci_lo) and math.isfinite(ci_hi)
+    ci_pct = int(round(ci_width * 100))
+
+    # Finite point-mass spikes (true probabilities on [0, 1], drawn taller-first so both arrows show)
+    spike_rows: list[dict[str, Any]] = []
+    for sloc in sorted(finite_spike_locs):
+        p_post_s = post_spikes.get(sloc, 0.0)
+        p_prior_s = prior_spikes.get(sloc, 0.0)
+        loc_rows: list[dict[str, Any]] = []
+        if p_post_s > 1e-6:
+            loc_rows.append(
+                {
+                    "x": float(sloc),
+                    "y0": 0.0,
+                    "prob": float(p_post_s),
+                    "curve": "Posterior",
+                }
+            )
+        if show_prior and p_prior_s > 1e-6:
+            loc_rows.append(
+                {
+                    "x": float(sloc),
+                    "y0": 0.0,
+                    "prob": float(p_prior_s),
+                    "curve": "Prior",
+                }
+            )
+        # Draw taller spike behind shorter spike so both stems and arrowheads remain clearly legible
+        loc_rows.sort(key=lambda r: float(r["prob"]), reverse=True)
+        spike_rows.extend(loc_rows)
+
+    has_spikes = len(spike_rows) > 0
+    is_dual_axis = has_cont_curve and has_spikes
+
     x_scale = alt.Scale(domain=[float(x_lo), float(x_hi)], zero=False)
-    y_scale = alt.Scale(domain=[0.0, float(y_top)], zero=True)
-    x_enc = alt.X("x:Q", title=x_title, scale=x_scale)
-    y_enc = alt.Y("y:Q", title=y_title, scale=y_scale)
+    x_enc = alt.X("x:Q", axis=alt.Axis(title=x_title, tickCount=6), scale=x_scale)
 
     curve_domain = ["Posterior", "Prior"] if show_prior else ["Posterior"]
     dash_range = [[1, 0], [6, 4]] if show_prior else [[1, 0]]
+    legend_cfg = alt.Legend(
+        title="Distribution",
+        symbolType="stroke",
+        symbolStrokeWidth=2.5,
+        symbolSize=625,
+        symbolOpacity=1.0,
+    )
     color_enc = alt.Color(
         "curve:N",
         title="Distribution",
         sort=curve_domain,
-        legend=alt.Legend(title="Distribution"),
+        legend=legend_cfg,
     )
     dash_enc = alt.StrokeDash(
         "curve:N",
         title="Distribution",
         sort=curve_domain,
         scale=alt.Scale(domain=curve_domain, range=dash_range),
-        legend=alt.Legend(title="Distribution"),
+        legend=legend_cfg,
     )
 
-    layers: list[alt.Chart] = []
+    y_top = y_ref_scale * (1.26 if has_cri else 1.12)
+    y_dens_scale = alt.Scale(domain=[0.0, float(y_top)], zero=True)
+    y_dens_axis = alt.Axis(title="Density", orient="left")
+    y_dens_enc = alt.Y("y:Q", axis=y_dens_axis, scale=y_dens_scale)
 
-    # Continuous curves
+    density_layers: list[alt.Chart] = []
     if has_cont_curve:
         curve_rows_x: list[float] = []
         curve_rows_y: list[float] = []
@@ -449,10 +499,10 @@ def posterior_and_prior_plot(
             curve_rows_y.extend(post_dens.tolist())
             curve_rows_lbl.extend(["Posterior"] * len(grid))
             post_area_df = pl.DataFrame({"x": grid.tolist(), "y": post_dens.tolist()})
-            layers.append(
+            density_layers.append(
                 alt.Chart(post_area_df)
-                .mark_area(opacity=0.18, clip=True)
-                .encode(x=x_enc, y=y_enc)
+                .mark_area(opacity=0.16, clip=True)
+                .encode(x=x_enc, y=y_dens_enc)
             )
         if show_prior and float(np.max(prior_dens)) > 1e-9:
             curve_rows_x.extend(grid.tolist())
@@ -461,67 +511,86 @@ def posterior_and_prior_plot(
 
         if curve_rows_x:
             cdf = pl.DataFrame({"x": curve_rows_x, "y": curve_rows_y, "curve": curve_rows_lbl})
-            layers.append(
+            density_layers.append(
                 alt.Chart(cdf)
                 .mark_line(strokeWidth=2.0, clip=True)
                 .encode(
                     x=x_enc,
-                    y=y_enc,
+                    y=y_dens_enc,
                     color=color_enc,
                     strokeDash=dash_enc,
                     tooltip=[
                         alt.Tooltip("curve:N", title="Distribution"),
                         alt.Tooltip("x:Q", format=".4f", title=x_title),
-                        alt.Tooltip("y:Q", format=".4f", title=y_title),
+                        alt.Tooltip("y:Q", format=".4f", title="Density"),
                     ],
                 )
             )
 
-    # Finite point-mass spikes (null models)
-    spike_rows: list[dict[str, Any]] = []
-    for sloc in sorted(finite_spike_locs):
-        p_post_s = post_spikes.get(sloc, 0.0)
-        p_prior_s = prior_spikes.get(sloc, 0.0)
-        if p_post_s > 1e-6:
-            spike_rows.append(
-                {
-                    "x": float(sloc),
-                    "y0": 0.0,
-                    "y": float(p_post_s * y_ref_scale),
-                    "prob": float(p_post_s),
-                    "curve": "Posterior",
-                }
+    def _build_cri_layers(bar_y_val: float, y_axis_cfg: alt.Axis, y_scale_cfg: alt.Scale) -> list[alt.Chart]:
+        if not has_cri:
+            return []
+        assert ci_lo is not None and ci_hi is not None
+        y_ci_enc = alt.Y("y:Q", axis=y_axis_cfg, scale=y_scale_cfg)
+        ci_df = pl.DataFrame({"x": [ci_lo], "x2": [ci_hi], "y": [bar_y_val]})
+        caps_df = pl.DataFrame({"x": [ci_lo, ci_hi], "y": [bar_y_val, bar_y_val]})
+        out_ci: list[alt.Chart] = [
+            alt.Chart(ci_df)
+            .mark_rule(strokeWidth=2.0, clip=True)
+            .encode(
+                x=x_enc,
+                x2="x2:Q",
+                y=y_ci_enc,
+                tooltip=[
+                    alt.Tooltip("x:Q", format=".4f", title=f"{ci_pct}% CI Lower"),
+                    alt.Tooltip("x2:Q", format=".4f", title=f"{ci_pct}% CI Upper"),
+                ],
+            ),
+            alt.Chart(caps_df)
+            .mark_tick(orient="vertical", thickness=2.0, size=10, clip=True)
+            .encode(x=x_enc, y=y_ci_enc),
+        ]
+        if med is not None and math.isfinite(med):
+            med_df = pl.DataFrame({"x": [med], "y": [bar_y_val]})
+            out_ci.append(
+                alt.Chart(med_df)
+                .mark_point(filled=True, size=70, opacity=1.0, clip=True)
+                .encode(
+                    x=x_enc,
+                    y=y_ci_enc,
+                    tooltip=[alt.Tooltip("x:Q", format=".4f", title="Posterior Median")],
+                )
             )
-        if show_prior and p_prior_s > 1e-6:
-            spike_rows.append(
-                {
-                    "x": float(sloc),
-                    "y0": 0.0,
-                    "y": float(p_prior_s * y_ref_scale),
-                    "prob": float(p_prior_s),
-                    "curve": "Prior",
-                }
-            )
+        return out_ci
 
-    if spike_rows:
+    prob_layers: list[alt.Chart] = []
+    if has_spikes:
+        max_spike_prob = max(float(r["prob"]) for r in spike_rows)
+        prob_top = max(max_spike_prob * 1.16, 0.05)
+        y_prob_scale = alt.Scale(domain=[0.0, float(prob_top)], zero=True, nice=False)
+        y_prob_axis = (
+            alt.Axis(title="Probability", orient="right", grid=False, tickCount=6)
+            if is_dual_axis
+            else alt.Axis(title="Probability", orient="left", tickCount=6)
+        )
         sdf = pl.DataFrame(spike_rows)
-        layers.append(
+        prob_layers.append(
             alt.Chart(sdf)
             .mark_rule(strokeWidth=2.2, clip=True)
             .encode(
                 x=x_enc,
-                y=alt.Y("y0:Q", title=y_title, scale=y_scale),
-                y2="y:Q",
+                y=alt.Y("y0:Q", axis=y_prob_axis, scale=y_prob_scale),
+                y2="prob:Q",
                 color=color_enc,
                 strokeDash=dash_enc,
             )
         )
-        layers.append(
+        prob_layers.append(
             alt.Chart(sdf)
-            .mark_point(filled=True, size=85, clip=True)
+            .mark_point(shape="triangle-up", filled=True, size=110, opacity=1.0, clip=True)
             .encode(
                 x=x_enc,
-                y=y_enc,
+                y=alt.Y("prob:Q", axis=y_prob_axis, scale=y_prob_scale),
                 color=color_enc,
                 tooltip=[
                     alt.Tooltip("curve:N", title="Point Mass"),
@@ -530,48 +599,53 @@ def posterior_and_prior_plot(
                 ],
             )
         )
+        if not has_cont_curve and has_cri:
+            prob_layers.extend(_build_cri_layers(max_spike_prob * 1.08, y_prob_axis, y_prob_scale))
 
-    # CrI whisker bar & median marker
-    if ci_lo is not None and ci_hi is not None and math.isfinite(ci_lo) and math.isfinite(ci_hi):
-        bar_y = y_ref_scale * 1.12
-        ci_pct = int(round(ci_width * 100))
-        ci_df = pl.DataFrame({"x": [ci_lo], "x2": [ci_hi], "y": [bar_y]})
-        layers.append(
-            alt.Chart(ci_df)
-            .mark_rule(strokeWidth=2.2, clip=True)
-            .encode(
-                x=x_enc,
-                x2="x2:Q",
-                y=y_enc,
-                tooltip=[
-                    alt.Tooltip("x:Q", format=".4f", title=f"{ci_pct}% CI Lower"),
-                    alt.Tooltip("x2:Q", format=".4f", title=f"{ci_pct}% CI Upper"),
-                ],
-            )
+    if has_cont_curve and has_cri:
+        density_layers.extend(_build_cri_layers(y_ref_scale * 1.15, y_dens_axis, y_dens_scale))
+
+    if is_dual_axis:
+        dens_group = (
+            alt.layer(*density_layers).resolve_scale(y="shared")
+            if len(density_layers) > 1
+            else density_layers[0]
         )
-        if med is not None and math.isfinite(med):
-            med_df = pl.DataFrame({"x": [med], "y": [bar_y]})
-            layers.append(
-                alt.Chart(med_df)
-                .mark_point(filled=True, size=75, clip=True)
-                .encode(
-                    x=x_enc,
-                    y=y_enc,
-                    tooltip=[alt.Tooltip("x:Q", format=".4f", title="Posterior Median")],
-                )
+        prob_group = (
+            alt.layer(*prob_layers).resolve_scale(y="shared")
+            if len(prob_layers) > 1
+            else prob_layers[0]
+        )
+        chart = (
+            alt.layer(dens_group, prob_group)
+            .resolve_scale(y="independent", color="shared", strokeDash="shared")
+            .resolve_legend(color="shared", strokeDash="shared")
+        )
+    elif density_layers:
+        chart = alt.layer(*density_layers)
+        if len(density_layers) > 1:
+            chart = chart.resolve_scale(color="shared", strokeDash="shared").resolve_legend(
+                color="shared", strokeDash="shared"
             )
-
-    # Ensure at least one layer exists even in degenerate edge cases
-    if not layers:
+    elif prob_layers:
+        chart = alt.layer(*prob_layers)
+        if len(prob_layers) > 1:
+            chart = chart.resolve_scale(color="shared", strokeDash="shared").resolve_legend(
+                color="shared", strokeDash="shared"
+            )
+    else:
         empty_df = pl.DataFrame({"x": [x_lo, x_hi], "y": [0.0, 0.0]})
-        layers.append(alt.Chart(empty_df).mark_line(clip=True).encode(x=x_enc, y=y_enc))
+        chart = alt.layer(alt.Chart(empty_df).mark_line(clip=True).encode(x=x_enc, y=y_dens_enc))
 
-    chart = alt.layer(*layers)
-    if len(layers) > 1:
-        chart = chart.resolve_scale(color="shared", strokeDash="shared").resolve_legend(
-            color="shared", strokeDash="shared"
+    props: dict[str, Any] = {"width": width, "height": height}
+    if has_cri and med is not None and math.isfinite(med):
+        props["title"] = alt.TitleParams(
+            text=f"median = {med:.3f}, {ci_pct}% CI: [{ci_lo:.3f}, {ci_hi:.3f}]",
+            fontWeight="normal",
+            fontSize=11,
+            anchor="middle",
         )
-    return chart.properties(width=width, height=height)
+    return chart.properties(**props)
 
 
 # ── 3. Individual Models Forest / Point-Interval Plot ────────────────────────

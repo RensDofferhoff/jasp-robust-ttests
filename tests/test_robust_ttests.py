@@ -858,3 +858,69 @@ def test_mcmc_trace_plot_inline_and_non_empty_for_large_chains(tmp_path: Path) -
     assert min(r["iter"] for r in rows2) >= 501
     assert max(r["iter"] for r in rows2) <= 500 + 1 + 4999 * 2
     assert list(tmp_path.glob("plotdata_*.arrow")) == []
+
+
+def test_wave8_dual_axis_probability_spikes_and_widened_x_domains() -> None:
+    """Wave 8 regressions: dual Density+Probability y-axes, widened delta [-2.5,2.5] & logSDR [-3,3], stroke legend."""
+    from jasp_robust_ttests.plots import posterior_and_prior_plot
+
+    rng = np.random.default_rng(42)
+    meta_models = [
+        {
+            "is_delta_null": True,
+            "is_rho_null": True,
+            "is_nu_null": True,
+            "prior_delta": {"distribution": "spike", "params": [0.0], "bounds": [-math.inf, math.inf]},
+            "prior_rho": {"distribution": "spike", "params": [0.5], "bounds": [0.0, 1.0]},
+            "prior_nu": {"distribution": "none", "params": [], "bounds": [0.0, math.inf]},
+        },
+        {
+            "is_delta_null": False,
+            "is_rho_null": False,
+            "is_nu_null": True,
+            "prior_delta": {"distribution": "normal", "params": [0.0, 1.0], "bounds": [-math.inf, math.inf], "bounds_type": [0, 0], "stan_bounds": [999.0, 999.0]},
+            "prior_rho": {"distribution": "beta", "params": [1.0, 1.0], "bounds": [0.0, 1.0], "bounds_type": [0, 0], "stan_bounds": [999.0, 999.0]},
+            "prior_nu": {"distribution": "none", "params": [], "bounds": [0.0, math.inf]},
+        },
+    ]
+    model_results = [
+        {"prior_prob": 0.50, "post_prob": 0.44},
+        {"prior_prob": 0.50, "post_prob": 0.56},
+    ]
+
+    # 1. Effect size (delta): widened to at least [-2.5, 2.5], dual right-hand Probability axis, triangle-up arrows
+    delta_draws = np.concatenate([np.zeros(440), rng.normal(0.55, 0.25, size=560)])
+    sp_delta = posterior_and_prior_plot(
+        delta_draws, meta_models, model_results, parameter="delta", show_prior=True
+    ).to_dict()
+    assert sp_delta["resolve"]["scale"]["y"] == "independent"
+    dens_line = sp_delta["layer"][0]["layer"][1]
+    assert dens_line["encoding"]["x"]["scale"]["domain"][0] <= -2.5
+    assert dens_line["encoding"]["x"]["scale"]["domain"][1] >= 2.5
+    assert dens_line["encoding"]["x"]["axis"]["tickCount"] == 6
+    assert dens_line["encoding"]["color"]["legend"]["symbolType"] == "stroke"
+    prob_arrow = sp_delta["layer"][1]["layer"][1]
+    assert prob_arrow["mark"]["shape"] == "triangle-up"
+    assert prob_arrow["encoding"]["y"]["axis"]["orient"] == "right"
+    assert prob_arrow["encoding"]["y"]["axis"]["title"] == "Probability"
+    prob_data_name = (prob_arrow.get("data") or sp_delta["layer"][1]["data"])["name"]
+    prob_rows = sp_delta["datasets"][prob_data_name]
+    by_curve = {r["curve"]: r["prob"] for r in prob_rows}
+    assert by_curve["Prior"] == pytest.approx(0.50)
+    assert by_curve["Posterior"] == pytest.approx(0.44)
+
+    # 2. Heterogeneity (log SDR): widened to at least [-3.0, 3.0] with dual Probability axis
+    rho_draws = np.concatenate([np.full(730, 0.5), rng.beta(12.0, 10.0, size=270)])
+    sp_rho = posterior_and_prior_plot(
+        rho_draws,
+        meta_models,
+        [{"prior_prob": 0.50, "post_prob": 0.73}, {"prior_prob": 0.50, "post_prob": 0.27}],
+        parameter="rho",
+        show_prior=True,
+        transform_rho=True,
+    ).to_dict()
+    assert sp_rho["resolve"]["scale"]["y"] == "independent"
+    rho_line = sp_rho["layer"][0]["layer"][1]
+    assert rho_line["encoding"]["x"]["scale"]["domain"][0] <= -3.0
+    assert rho_line["encoding"]["x"]["scale"]["domain"][1] >= 3.0
+
